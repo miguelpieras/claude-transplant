@@ -7011,6 +7011,7 @@ struct StateChecks {
     static func main() {
         let checking = Model(config: Config(node: "fixture", script: "fixture"))
         precondition(checking.flowChecking && requests.count == 1)
+        precondition(!checking.flowResume)
         requests.removeFirst().2(1, "claude-transplant-resume: Could not read the open Claude Desktop profile")
         precondition(!checking.flowChecking && checking.flowPlan == nil)
         precondition(checking.flowError == "Could not read the open Claude Desktop profile")
@@ -7018,7 +7019,8 @@ struct StateChecks {
         precondition(requests.count == 1 && requests[0].0 == ["local-identity", "--json"] && !checking.flowChecking)
         requests.removeFirst().2(1, "")
         precondition(requests.isEmpty && checking.flowError == "Could not read the open Claude Desktop profile")
-        let planJSON = #"{"from":{"account":"source","org":"personal"},"to":{"account":"target","org":"personal"},"count":1,"moving":true,"token":"fixture","resume":[]}"#
+        let candidate = #"{"recordId":"local_01234567-89ab-cdef-0123-456789abcdef","cliSessionId":"01234567-89ab-cdef-0123-456789abcdef","title":"Interrupted conversation","reason":"Pending check"}"#
+        let planJSON = #"{"from":{"account":"source","org":"personal"},"to":{"account":"target","org":"personal"},"count":1,"moving":true,"token":"fixture","resume":["# + candidate + "]}"
         checking.flowPlan = try! JSONDecoder().decode(LocalPlan.self, from: Data(planJSON.utf8))
         checking.refresh()
         precondition(checking.flowChecking && checking.flowError.isEmpty)
@@ -7047,19 +7049,28 @@ struct StateChecks {
         checking.flowPlan = try! JSONDecoder().decode(LocalPlan.self, from: Data(planJSON.utf8))
         checking.startWorkflow()
         precondition(checking.flowBusy && checking.running)
-        // A verified destination can move local records without a project check or source capture.
-        precondition(requests.count == 1 && requests[0].0 == ["local-move", "--restart-approved", "fixture", "--json"])
+        // Move only is the default even when the action can resume conversations.
+        precondition(requests.count == 1 && requests[0].0 == ["local-move", "--restart-approved", "fixture", "--json", "--no-resume"])
         requests.removeFirst().2(1, "fixture local move failure")
         let afterMove = requests.removeFirst()
         precondition(afterMove.0 == ["local-plan", "--json"])
         afterMove.1(#"{"setup":true}"#); afterMove.2(0, "")
         precondition(requests.isEmpty && !checking.flowBusy && !checking.running)
         precondition(checking.flowActionError == "fixture local move failure")
+        checking.flowPlan = try! JSONDecoder().decode(LocalPlan.self, from: Data(planJSON.utf8))
+        checking.startWorkflow()
+        let moveOnly = requests.removeFirst()
+        moveOnly.1(#"{"done":true,"ok":true,"moved":1,"target":{"account":"target","org":"personal"},"resume":["# + candidate + "]}")
+        moveOnly.2(0, "")
+        precondition(!checking.flowBusy && !checking.running && checking.note == "Moved 1 conversation.")
+        precondition(requests.count == 1 && requests[0].0 == ["local-plan", "--json"])
+        requests.removeFirst().2(1, "fixture refresh")
         let sourcePlanJSON = #"{"from":{"account":"source","org":"personal"},"to":{"account":"source","org":"personal"},"count":1,"moving":false,"token":"fixture","resume":[]}"#
         checking.flowPlan = try! JSONDecoder().decode(LocalPlan.self, from: Data(sourcePlanJSON.utf8))
-        checking.startWorkflow()
+        checking.startWorkflow(resume: true)
         precondition(checking.flowBusy && checking.running && requests.count == 1)
         precondition(requests[0].0 == ["local-move", "--restart-approved", "fixture", "--json"])
+        precondition(!checking.flowResume)
         let resume = requests.removeFirst()
         resume.1(#"{"done":true,"ok":true,"moved":0,"resume":[],"target":{"account":"source","org":"personal"}}"#); resume.2(0, "")
         precondition(!checking.flowBusy && !checking.running && checking.note.contains("Your conversations are on this plan"))

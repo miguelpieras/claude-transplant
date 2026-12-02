@@ -21,7 +21,7 @@ The fork has its own command, app identity, and settings directory. Quit the ori
 
 1. On first use, open **Accounts** and select **Use these conversations** for the source account and plan. You can select its saved local records after you change accounts.
 2. Sign into the destination in **Claude Desktop** and select its **Personal Max or Personal Pro** plan. A terminal Claude Code login does not change the Desktop account.
-3. Click **Move and resume**. Claude closes briefly, the app moves the local records, and Claude opens again. Clear **Resume stopped conversations** to move without continuation messages.
+3. Click **Move**. Claude closes briefly, the app moves the local conversations, and Claude opens again. To continue specific conversations, open them in Claude Code and send a message in each one. Select **Resume stopped conversations** before a move if you want the app to continue all eligible conversations.
 4. Read the result and open **Details** for any conversation that needs attention.
 
 The menu bar flow moves local conversations directly. It does not copy or check cloud Projects. It needs no source capture or source login before the move. Old or failed project captures do not block it.
@@ -34,7 +34,7 @@ The same recovery action is available in the terminal with `claude-transplant-re
 
 The collection follows its last destination. New conversations created there join the next move. Conversations that were already in a destination before the move stay there if you later move the collection away. **Accounts → Choose a different source** explicitly starts a new collection from all records in that account and plan.
 
-For the next move, sign into the next Personal plan and click **Move and resume**. On the current plan, **Resume stopped conversations** can continue recent unfinished work without a move. The inherited CLI `undo` command uses different receipts and is disabled once a collection has been selected.
+For the next move, sign into the next Personal plan and click **Move**. On the current plan, **Resume stopped conversations** can continue recent unfinished work without a move. The inherited CLI `undo` command uses different receipts and is disabled once a collection has been selected.
 
 ### Resume behavior
 

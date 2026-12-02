@@ -59,6 +59,7 @@ extension Model {
             guard let self else { return }
             flowRefreshing = false
             if status == 0, let data = output.data(using: .utf8), let plan = try? JSONDecoder().decode(LocalPlan.self, from: data) {
+                if flowPlan?.token != plan.token { flowResume = false }
                 flowPlan = plan
                 flowNeedsSource = false
                 flowProfileMismatch = false
@@ -115,20 +116,22 @@ extension Model {
         }
     }
 
-    func startWorkflow(limitsOnly: Bool = false) {
+    func startWorkflow(resume: Bool = false, limitsOnly: Bool = false) {
         guard let plan = flowPlan, !flowBusy, !flowChecking else { return }
         if limitsOnly && (plan.moving || plan.recovery == true || (plan.limitResumeCount ?? 0) == 0) { return }
         flowActionError = ""
-        if (limitsOnly || flowResume) && !plan.resume.isEmpty && !AXIsProcessTrusted() {
+        let resumeRequested = resume || limitsOnly
+        if resumeRequested && !plan.resume.isEmpty && !AXIsProcessTrusted() {
             let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(prompt)
             flowActionError = "Enable Claude Transplant Resume in System Settings → Privacy & Security → Accessibility, then click again."
             return
         }
-        startLocalWorkflow(plan, limitsOnly: limitsOnly)
+        flowResume = false
+        startLocalWorkflow(plan, resume: resumeRequested, limitsOnly: limitsOnly)
     }
 
-    private func startLocalWorkflow(_ plan: LocalPlan, limitsOnly: Bool) {
+    private func startLocalWorkflow(_ plan: LocalPlan, resume: Bool, limitsOnly: Bool) {
         flowBusy = true
         flowAlreadyRunning = []
         running = true
@@ -138,7 +141,7 @@ extension Model {
         var result: LocalResult?
         var args = ["local-move", "--restart-approved", plan.token, "--json"]
         if limitsOnly { args.append("--limits-only") }
-        else if !flowResume { args.append("--no-resume") }
+        else if !resume { args.append("--no-resume") }
         run(args, line: { [weak self] line in
             guard let data = line.data(using: .utf8), let event = try? JSONDecoder().decode(LocalResult.self, from: data) else { return }
             if let text = event.text { self?.note = text }
@@ -151,15 +154,18 @@ extension Model {
                 refreshWorkflow()
                 return
             }
-            let items = result.resume ?? []
+            let moved = result.moved ?? 0
+            let items = resume ? result.resume ?? [] : []
             if items.isEmpty {
-                note = result.moved ?? 0 > 0 ? "Moved \(result.moved ?? 0) records. \(flowResume ? "No recent interrupted conversations need a restart." : "Automatic resume is off.")" : "Your conversations are on this plan. No recent interrupted conversations need a restart."
+                let noun = moved == 1 ? "conversation" : "conversations"
+                note = moved > 0 ? "Moved \(moved) \(noun)." : "Your conversations are on this plan."
                 if limitsOnly { note = "No recent conversations with a usage-limit error need a restart." }
+                else if resume { note += " No recent interrupted conversations need a restart." }
                 flowBusy = false; running = false; refreshWorkflow()
                 return
             }
             note = "Resuming \(items.count) conversations"
-            self.resumeWorkflow(items, target: target, index: 0, moved: result.moved ?? 0)
+            self.resumeWorkflow(items, target: target, index: 0, moved: moved)
         }
     }
 
@@ -317,15 +323,15 @@ struct WorkflowPanel: View {
                 } else if plan.moving {
                     Text("Move these local conversations to this account. Claude will close briefly, then open again.").font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Text("To move these conversations, sign out of Claude and sign into the destination Personal plan. Then click Move and resume.").font(.caption).foregroundStyle(.secondary)
+                    Text("To move these conversations, sign out of Claude and sign into the destination Personal plan. Then click Move.").font(.caption).foregroundStyle(.secondary)
                 }
                 if plan.moving {
                     Toggle("Resume stopped conversations", isOn: $model.flowResume).font(.caption).disabled(model.flowBusy)
                     if model.flowResume && !plan.resume.isEmpty { Text("Sends a Continue message to unfinished conversations active in the last 24 hours.").font(.caption).foregroundStyle(.secondary) }
-                    Button(plan.recovery == true ? "Recover move" : model.flowResume ? "Move and resume" : "Move") { model.startWorkflow() }
+                    Button(plan.recovery == true ? "Recover move" : model.flowResume ? "Move and resume" : "Move") { model.startWorkflow(resume: model.flowResume) }
                         .buttonStyle(.borderedProminent).disabled(model.flowBusy || model.flowChecking)
                 } else {
-                    Button("Resume stopped conversations (\(plan.resume.count))") { model.flowResume = true; model.startWorkflow() }
+                    Button("Resume stopped conversations (\(plan.resume.count))") { model.startWorkflow(resume: true) }
                         .buttonStyle(.borderedProminent).disabled(model.flowBusy || model.flowChecking || plan.resume.isEmpty)
                 }
                 if !plan.moving && plan.recovery != true {

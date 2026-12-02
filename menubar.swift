@@ -250,7 +250,7 @@ final class Model: ObservableObject {
     @Published var flowNeedsSource = false
     @Published var flowProfileMismatch = false
     @Published var flowSource = ""
-    @Published var flowResume = true
+    @Published var flowResume = false
     var flowChoosingSource = false
     @Published var flowError = ""
     @Published var flowActionError = ""
