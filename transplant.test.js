@@ -7020,7 +7020,7 @@ struct StateChecks {
         requests.removeFirst().2(1, "")
         precondition(requests.isEmpty && checking.flowError == "Could not read the open Claude Desktop profile")
         let candidate = #"{"recordId":"local_01234567-89ab-cdef-0123-456789abcdef","cliSessionId":"01234567-89ab-cdef-0123-456789abcdef","title":"Interrupted conversation","reason":"Pending check"}"#
-        let planJSON = #"{"from":{"account":"source","org":"personal"},"to":{"account":"target","org":"personal"},"count":1,"moving":true,"token":"fixture","resume":["# + candidate + "]}"
+        let planJSON = #"{"from":{"account":"source","org":"personal"},"to":{"account":"target","org":"personal"},"count":1,"moving":true,"token":"fixture","alreadyPresent":["local_11234567-89ab-cdef-0123-456789abcdef"],"resume":["# + candidate + "]}"
         checking.flowPlan = try! JSONDecoder().decode(LocalPlan.self, from: Data(planJSON.utf8))
         checking.refresh()
         precondition(checking.flowChecking && checking.flowError.isEmpty)
@@ -7039,6 +7039,7 @@ struct StateChecks {
         let verified = requests.removeFirst()
         verified.1(planJSON); verified.2(0, "")
         precondition(!checking.flowChecking && checking.flowError.isEmpty && checking.flowPlan?.to.account == "target")
+        precondition(checking.flowPlan?.alreadyPresent?.count == 1)
         checking.refreshWorkflow()
         requests.removeFirst().2(0, "")
         precondition(!checking.flowChecking && checking.flowPlan == nil && !checking.flowError.isEmpty)
@@ -7060,9 +7061,9 @@ struct StateChecks {
         checking.flowPlan = try! JSONDecoder().decode(LocalPlan.self, from: Data(planJSON.utf8))
         checking.startWorkflow()
         let moveOnly = requests.removeFirst()
-        moveOnly.1(#"{"done":true,"ok":true,"moved":1,"target":{"account":"target","org":"personal"},"resume":["# + candidate + "]}")
+        moveOnly.1(#"{"done":true,"ok":true,"moved":1,"alreadyPresent":1,"target":{"account":"target","org":"personal"},"resume":["# + candidate + "]}")
         moveOnly.2(0, "")
-        precondition(!checking.flowBusy && !checking.running && checking.note == "Moved 1 conversation.")
+        precondition(!checking.flowBusy && !checking.running && checking.note == "Moved 1 conversation. 1 already on this plan.")
         precondition(requests.count == 1 && requests[0].0 == ["local-plan", "--json"])
         requests.removeFirst().2(1, "fixture refresh")
         let sourcePlanJSON = #"{"from":{"account":"source","org":"personal"},"to":{"account":"source","org":"personal"},"count":1,"moving":false,"token":"fixture","resume":[]}"#

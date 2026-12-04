@@ -2,6 +2,7 @@ import {createHash, randomUUID} from 'node:crypto'
 import {spawnSync} from 'node:child_process'
 import {readdir, readFile, realpath, rename, mkdir, link, unlink, stat, open} from 'node:fs/promises'
 import path from 'node:path'
+import {isDeepStrictEqual} from 'node:util'
 import {accounts, checkDesktopProfile, layout, signedIn, locked} from './transplant.js'
 
 const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
@@ -179,7 +180,9 @@ export async function planLocal(paths,{allAccounts=null,includeResume=true,limit
   if(limitsOnly && (pending || !same(group.current,to))) throw new Error('Resume limit-stopped requires the collection to be on the current plan. No records were moved.')
   if(pending){
     if(!same(pending.to,to))throw new Error(`Sign into ${pending.to.label} to recover the interrupted move`)
-    return {from:pending.from,to:pending.to,count:pending.records.length,moving:true,recovery:true,token:pending.token,records:pending.records.map(row=>row.name),resume:includeResume?pending.resume??[]:[]}
+    const alreadyPresent=pending.alreadyPresent??[]
+    const records=[...pending.records.map(row=>row.name),...alreadyPresent].sort()
+    return {from:pending.from,to:pending.to,count:pending.records.length,moving:true,recovery:true,token:pending.token,records,alreadyPresent,resume:includeResume?pending.resume??[]:[]}
   }
   const from=all.find(row=>same(row,group.current))
   if (!from) throw new Error('The previous source account is missing')
@@ -187,10 +190,14 @@ export async function planLocal(paths,{allAccounts=null,includeResume=true,limit
   const dir=namespace(paths,from), keep=new Set(group.preserve?.[`${from.account}/${from.org}`]??[])
   const selected=(await names(dir)).filter(name=>!keep.has(name))
   if (!selected.length) throw new Error('No conversations remain in the recorded source account')
-  const token=digest(JSON.stringify({profileId:paths.profileId,from:ref(from),to:ref(to),selected}))
-  const candidates=includeResume?await resumeCandidates(paths,dir,selected):[]
+  const moving=!same(from,to)
+  const alreadyPresent=moving?(await inspectMove(dir,namespace(paths,to),selected)).alreadyPresent:[]
+  const present=new Set(alreadyPresent)
+  const remaining=selected.filter(name=>!present.has(name))
+  const token=digest(JSON.stringify({profileId:paths.profileId,from:ref(from),to:ref(to),selected,alreadyPresent}))
+  const candidates=includeResume?await resumeCandidates(paths,dir,remaining):[]
   const limited=candidates.filter(item=>item.reason==='Usage limit reached')
-  return {from:ref(from),to:ref(to),count:selected.length,moving:!same(from,to),token,records:selected,
+  return {from:ref(from),to:ref(to),count:remaining.length,moving,token,records:selected,alreadyPresent,
     resume:limitsOnly?limited:candidates,limitResumeCount:limited.length}
 }
 
@@ -224,38 +231,78 @@ function transferTasks(source,target,ids) {
   }
 }
 
+async function inspectMove(src,dst,selected) {
+  if (selected.some(name=>!RECORD.test(name))) throw new Error('Invalid local record filename')
+  const existing=await names(dst)
+  const byName=new Map(),bySession=new Map()
+  for (const name of existing) {
+    const data=await read(path.join(dst,name))
+    byName.set(name,data)
+    if (data?.cliSessionId) {
+      const matches=bySession.get(data.cliSessionId)??[]
+      if (ID.test(data.cliSessionId) && data.sessionId===name.slice(0,-5) && data.transcriptUnavailable!==true) matches.push(name)
+      bySession.set(data.cliSessionId,matches)
+    }
+  }
+  const rows=[],alreadyPresent=[],destinationCopies=new Set()
+  for (const name of selected) {
+    const raw=await readFile(path.join(src,name)),data=JSON.parse(raw)
+    if (data.sessionId!==name.slice(0,-5)) throw new Error('Source record identity mismatch')
+    const collision=`Destination collision for "${data.title??name}"`
+    if (await exists(path.join(dst,`deleted_${data.sessionId.slice(6)}`))) throw new Error(collision)
+    if (byName.has(name)) {
+      const target=byName.get(name)
+      const sameHistory=ID.test(data.cliSessionId??'') && target?.cliSessionId===data.cliSessionId && target.transcriptUnavailable!==true
+      const metadataOnly=!data.cliSessionId && data.transcriptUnavailable===true
+      if (target?.sessionId!==data.sessionId || !(sameHistory || metadataOnly || isDeepStrictEqual(target,data))) throw new Error(collision)
+      alreadyPresent.push(name)
+      destinationCopies.add(name)
+    } else if (await exists(path.join(dst,name))) {
+      throw new Error(collision)
+    } else if (bySession.has(data.cliSessionId)) {
+      const matches=bySession.get(data.cliSessionId)
+      if (!matches.length) throw new Error(collision)
+      alreadyPresent.push(name)
+      for (const match of matches) destinationCopies.add(match)
+    } else {
+      rows.push({name,data,sha:digest(raw)})
+    }
+  }
+  return {rows,existing,alreadyPresent,destinationCopies}
+}
+
 export async function moveRecords(paths,plan,{checkStopped=assertDesktopStopped,afterRecord=null}={}) {
   const src=namespace(paths,plan.from),dst=namespace(paths,plan.to)
   if (same(plan.from,plan.to)) return {moved:0}
-  if (plan.records.some(name=>!RECORD.test(name))) throw new Error('Invalid local record filename')
-  const rows=[]
-  for (const name of plan.records) {
-    const raw=await readFile(path.join(src,name)),data=JSON.parse(raw)
-    if (data.sessionId!==name.slice(0,-5)) throw new Error('Source record identity mismatch')
-    if (await exists(path.join(dst,name)) || await exists(path.join(dst,`deleted_${data.sessionId.slice(6)}`))) throw new Error(`Destination collision: ${data.title??name}`)
-    rows.push({name,raw,data,sha:digest(raw)})
-  }
-  const ids=new Set(rows.map(row=>row.data.cliSessionId).filter(Boolean))
-  const existing=await names(dst)
-  for(const name of existing) if(ids.has((await read(path.join(dst,name))).cliSessionId)) throw new Error('Destination already has a record for this conversation')
+  const {rows,existing,alreadyPresent,destinationCopies}=await inspectMove(src,dst,plan.records)
+  if (!isDeepStrictEqual(alreadyPresent,plan.alreadyPresent??[])) throw new Error('The conversations on the destination changed. Refresh and try again.')
+  const result={moved:rows.length,...(alreadyPresent.length?{alreadyPresent:alreadyPresent.length}:{})}
+  if (!rows.length) return result
   await checkStopped(paths,rows)
-  await mkdir(dst,{recursive:true})
   const sourceFile=path.join(src,'scheduled-tasks.json'),targetFile=path.join(dst,'scheduled-tasks.json')
   const source=await read(sourceFile,{scheduledTasks:[]}),target=await read(targetFile,{scheduledTasks:[]})
+  const movingNames=new Set(rows.map(row=>row.name))
   const sessionIds=new Set(rows.map(row=>row.data.sessionId))
+  const skippedSessions=new Set(alreadyPresent.map(name=>name.slice(0,-5)))
+  const movingRuns=new Set(rows.map(row=>row.data.scheduledTaskId).filter(Boolean))
   const taskIds=new Set((source.scheduledTasks??[]).filter(task=>sessionIds.has(task.notifySessionId)).map(task=>task.id))
-  for(const task of source.scheduledTasks??[]) if(taskIds.has(task.id) && !sessionIds.has(task.notifySessionId)) throw new Error('Incomplete scheduled-task family')
-  for(const name of (await names(src)).filter(name=>!plan.records.includes(name))) {
-    const data=await read(path.join(src,name))
-    if(taskIds.has(data.scheduledTaskId)) throw new Error('A scheduled-task run would be left behind')
+  for(const task of source.scheduledTasks??[]) {
+    if((taskIds.has(task.id) && !sessionIds.has(task.notifySessionId)) || (movingRuns.has(task.id) && skippedSessions.has(task.notifySessionId))) throw new Error('Incomplete scheduled-task family')
+  }
+  if (taskIds.size) {
+    for (const name of (await names(src)).filter(name=>!movingNames.has(name))) {
+      const data=await read(path.join(src,name))
+      if (taskIds.has(data.scheduledTaskId)) throw new Error('A scheduled-task run would be left behind')
+    }
   }
   const nextSource=structuredClone(source),nextTarget=structuredClone(target)
   transferTasks(nextSource,nextTarget,taskIds)
   const originalGroup=await collection(paths)
   const pendingFile=path.join(paths.state,'local-workflow-pending.json')
   if(await exists(pendingFile)) throw new Error('A previous local move needs recovery; no new move was started')
-  const journal={from:plan.from,to:plan.to,token:plan.token,resume:plan.resume,records:rows.map(({name,sha})=>({name,sha})),taskIds:[...taskIds],phase:'records',
+  const journal={from:plan.from,to:plan.to,token:plan.token,resume:plan.resume,records:rows.map(({name,sha})=>({name,sha})),alreadyPresent,taskIds:[...taskIds],phase:'records',
     sourceTaskOrder:(source.scheduledTasks??[]).map(row=>row.id),sourceTaskKeys:Object.keys(source),targetTaskKeys:Object.keys(target),sourceBefore:registryDigest(source),sourceAfter:registryDigest(nextSource),targetBefore:registryDigest(target),targetAfter:registryDigest(nextTarget)}
+  await mkdir(dst,{recursive:true})
   await atomic(pendingFile,journal)
   const completed=[]
   try {
@@ -270,12 +317,13 @@ export async function moveRecords(paths,plan,{checkStopped=assertDesktopStopped,
     for(const row of rows) if(await exists(path.join(src,row.name)) || digest(await readFile(path.join(dst,row.name)))!==row.sha) throw new Error('Record verification failed')
     const group=await collection(paths)
     group.preserve??={}
-    group.preserve[`${plan.to.account}/${plan.to.org}`]??=existing
-    group.current=plan.to;group.records=plan.records;group.lastMoveAt=new Date().toISOString()
+    const destination=`${plan.to.account}/${plan.to.org}`
+    group.preserve[destination]=[...new Set([...(group.preserve[destination]??existing),...destinationCopies])].sort()
+    group.current=plan.to;group.records=[...movingNames];group.lastMoveAt=new Date().toISOString()
     group.resume=plan.resume
     await atomic(path.join(paths.state,'local-workflow.json'),group)
     await unlink(pendingFile)
-    return {moved:rows.length}
+    return result
   } catch(error) {
     if(taskIds.size){await atomic(sourceFile,source);await atomic(targetFile,target)}
     for(const row of completed.reverse()) {
@@ -330,7 +378,7 @@ export async function recoverLocal(paths,{checkStopped=assertDesktopStopped}={})
     await unlink(targetPath)
   }
   const group=await collection(paths)
-  group.current=journal.from;group.records=journal.records.map(row=>row.name);group.resume=journal.resume
+  group.current=journal.from;group.records=[...journal.records.map(row=>row.name),...(journal.alreadyPresent??[])].sort();group.resume=journal.resume
   await atomic(path.join(paths.state,'local-workflow.json'),group)
   await unlink(file)
 }
@@ -416,18 +464,23 @@ export async function runLocal(paths,command,token,emit,{source=null,includeResu
     if(plan.setup)throw new Error('Select the source account first')
     if(plan.token!==token)throw new Error('The account or session list changed. Refresh and try again.')
     checkDesktopProfile(paths)
-    if(plan.moving){
+    const target=paths.profileId?{...plan.to,profileId:paths.profileId}:plan.to
+    let move={moved:0}
+    if (plan.moving && plan.count===0) return emit({done:true,ok:true,...move,alreadyPresent:plan.alreadyPresent.length,resume:[],target})
+    if (plan.moving) {
       emit({stage:'close',text:'Closing Claude briefly'})
       await(io.quitDesktop??quitDesktop)(paths)
       const moveOptions={checkStopped:io.checkStopped??assertDesktopStopped}
-      try{if(plan.recovery)await recoverLocal(paths,moveOptions);emit({stage:'move',text:`Moving ${plan.count} records`});await moveRecords(paths,plan,moveOptions)}
+      try {
+        if (plan.recovery) await recoverLocal(paths,moveOptions)
+        emit({stage:'move',text:`Moving ${plan.count} records`})
+        move=await moveRecords(paths,plan,moveOptions)
+      }
       finally{await(io.openDesktop??openDesktop)(paths)}
-    } else {
-      const group=await collection(paths);group.resume=plan.resume;await atomic(path.join(paths.state,'local-workflow.json'),group)
     }
     const group=await collection(paths);group.lastResumeAt=new Date().toISOString();group.resume=plan.resume
     await atomic(path.join(paths.state,'local-workflow.json'),group)
     await rememberLocalProfile(paths)
-    emit({done:true,ok:true,moved:plan.moving?plan.count:0,resume:plan.resume,target:paths.profileId?{...plan.to,profileId:paths.profileId}:plan.to})
+    emit({done:true,ok:true,...move,resume:plan.resume,target})
   })
 }

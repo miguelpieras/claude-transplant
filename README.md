@@ -69,7 +69,8 @@ On a Mac without a Developer ID Application identity, a first installation can u
 ## Data and account checks
 
 - The move changes Desktop record ownership. Transcripts and sidecar files stay at their shared local paths. It does not need a full history copy.
-- It checks destination collisions and active workers. A metadata journal supports recovery from an interrupted move. It refuses to recover records that changed after the interruption.
+- When a conversation is already on the destination plan, the app keeps both copies and moves the remaining conversations. Automatic resume after a move applies to the conversations that moved.
+- The app checks for conflicting records, deletion markers, and active workers. A journal records each move so the app can recover after an interruption. If a record changes after an interruption, recovery stops.
 - Scheduled-task settings move with their records; disabled tasks stay disabled. Scheduled runs are not resumed by this button.
 - Account verification reads the current Claude Desktop login, including its cookie database and Safe Storage key in macOS Keychain. It makes authenticated requests only to `https://claude.ai` to read account and organization metadata. Successful checks are cached for up to five minutes. No cookie or key is saved in the fork's settings.
 - The app stores account labels, record IDs, and move/resume metadata locally in `~/Library/Application Support/claude-transplant-resume/`. Old project captures can also be in this folder. Do not upload it to a public issue.

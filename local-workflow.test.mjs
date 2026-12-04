@@ -339,14 +339,79 @@ test('local move ignores failed project captures and keeps shared history unchan
   }
 })
 
-for(const collision of ['filename','session','deleted'])test(`refuses ${collision} collision before moving any record`,async t=>{
+test('a move keeps destination copies of matching conversations and reports the records that moved',async t=>{
+  const f=await fixture(t),events=[],desktop=[]
+  const first=await get(path.join(f.src,name(10)))
+  const missingHistory=await get(path.join(f.src,name(11)))
+  const alias=await get(path.join(f.src,name(12)))
+  delete missingHistory.cliSessionId
+  await put(path.join(f.src,name(11)),{...missingHistory,transcriptUnavailable:true})
+  const duplicates=[
+    [name(10),{...first,isArchived:true}],
+    [name(11),{...missingHistory,cliSessionId:uuid(111)}],
+    [name(21),{...alias,sessionId:name(21).slice(0,-5)}]
+  ]
+  for (const [file,data] of duplicates) await put(path.join(f.dst,file),data)
+  await put(path.join(f.src,name(30)),{sessionId:name(30).slice(0,-5),cliSessionId:uuid(130),lastActivityAt:Date.now(),error:'Weekly limit reached'})
+  const group=await collection(f.paths),destination=`${f.to.account}/${f.to.org}`
+  group.preserve[destination]=[name(20)]
+  await put(path.join(f.paths.state,'local-workflow.json'),group)
+  const sourceCopies=await Promise.all([10,11,12].map(n=>readFile(path.join(f.src,name(n)),'utf8')))
+
+  const plan=()=>planLocal(f.paths,{allAccounts:[f.from,f.to]})
+  const preview=await plan()
+  assert.equal(preview.count,1)
+  assert.deepEqual(preview.alreadyPresent,[name(10),name(11),name(12)])
+  assert.deepEqual(preview.resume.map(item=>item.recordId),[name(30).slice(0,-5)])
+  await runLocal(f.paths,'local-move',preview.token,row=>events.push(row),{io:{
+    plan,quitDesktop:async()=>desktop.push('close'),checkStopped:stopped,openDesktop:async()=>desktop.push('open')
+  }})
+  assert.deepEqual(desktop,['close','open'])
+  assert.deepEqual(events.at(-1),{done:true,ok:true,moved:1,alreadyPresent:3,resume:preview.resume,target:preview.to})
+  assert.deepEqual(await Promise.all([10,11,12].map(n=>readFile(path.join(f.src,name(n)),'utf8'))),sourceCopies)
+  for (const [file,data] of duplicates) assert.deepEqual(await get(path.join(f.dst,file)),data)
+  assert.deepEqual((await collection(f.paths)).records,[name(30)])
+  const next=await planLocal(f.paths,{allAccounts:[{...f.to,active:false},{...f.from,active:true}]})
+  assert.deepEqual(next.records,[name(30)])
+})
+
+test('when every conversation is already present, the move leaves Claude open',async t=>{
+  const f=await fixture(t),events=[]
+  for (const n of [10,11,12]) await writeFile(path.join(f.dst,name(n)),f.original[n-10])
+  const plan=()=>planLocal(f.paths,{allAccounts:[f.from,f.to]})
+  const preview=await plan()
+  assert.equal(preview.count,0)
+  const before=await collection(f.paths)
+  await runLocal(f.paths,'local-move',preview.token,row=>events.push(row),{io:{plan,quitDesktop:()=>assert.fail('Claude should stay open')}})
+  assert.deepEqual(events,[{done:true,ok:true,moved:0,alreadyPresent:3,resume:[],target:preview.to}])
+  assert.deepEqual(await collection(f.paths),before)
+  assert.deepEqual(await Promise.all([10,11,12].map(n=>readFile(path.join(f.src,name(n)),'utf8'))),f.original)
+})
+
+for(const collision of ['filename','different transcript','invalid alias','deleted'])test(`refuses ${collision} collision before moving any record`,async t=>{
   const f=await fixture(t)
   if(collision==='filename')await put(path.join(f.dst,name(10)),{unrelated:true})
-  if(collision==='session')await put(path.join(f.dst,name(21)),{sessionId:name(21).slice(0,-5),cliSessionId:uuid(110)})
+  if(collision==='different transcript')await put(path.join(f.dst,name(10)),{sessionId:name(10).slice(0,-5),cliSessionId:uuid(999)})
+  if(collision==='invalid alias')await put(path.join(f.dst,name(21)),{cliSessionId:uuid(110)})
   if(collision==='deleted')await writeFile(path.join(f.dst,`deleted_${uuid(10)}`),'')
   const before=await readdir(f.dst)
-  await assert.rejects(moveRecords(f.paths,f.plan,{checkStopped:stopped}),/collision|already has/)
+  await assert.rejects(planLocal(f.paths,{allAccounts:[f.from,f.to]}),/Destination collision/)
+  await assert.rejects(moveRecords(f.paths,f.plan,{checkStopped:stopped}),/Destination collision/)
   assert.deepEqual(await readdir(f.dst),before)
+  assert.deepEqual(await Promise.all([10,11,12].map(n=>readFile(path.join(f.src,name(n)),'utf8'))),f.original)
+})
+
+test('a match that appears after approval stops the move',async t=>{
+  const f=await fixture(t),desktop=[]
+  await assert.rejects(runLocal(f.paths,'local-move',f.plan.token,()=>{},{io:{
+    plan:async()=>f.plan,
+    quitDesktop:async()=>{
+      desktop.push('close')
+      await writeFile(path.join(f.dst,name(10)),f.original[0])
+    },
+    checkStopped:stopped,openDesktop:async()=>desktop.push('open')
+  }}),/conversations on the destination changed/)
+  assert.deepEqual(desktop,['close','open'])
   assert.deepEqual(await Promise.all([10,11,12].map(n=>readFile(path.join(f.src,name(n)),'utf8'))),f.original)
 })
 
@@ -386,6 +451,20 @@ test('disabled scheduled tasks and their retry state stay disabled and intact',a
   assert.deepEqual((await get(path.join(f.src,'scheduled-tasks.json'))).scheduledTasks,[])
 })
 
+test('a destination match cannot split a scheduled task from its run',async t=>{
+  const f=await fixture(t),sourceFile=path.join(f.src,'scheduled-tasks.json')
+  const tasks={scheduledTasks:[{id:'deleted-routine',enabled:false,notifySessionId:name(10).slice(0,-5)}]}
+  await put(sourceFile,tasks)
+  for (const n of [10,11]) {
+    await writeFile(path.join(f.dst,name(n)),f.original[n-10])
+    const plan=await planLocal(f.paths,{allAccounts:[f.from,f.to]})
+    await assert.rejects(moveRecords(f.paths,plan,{checkStopped:stopped}),/scheduled-task/)
+    assert.deepEqual(await get(sourceFile),tasks)
+    assert.deepEqual(await Promise.all([10,11,12].map(i=>readFile(path.join(f.src,name(i)),'utf8'))),f.original)
+    await rm(path.join(f.dst,name(n)))
+  }
+})
+
 async function crash(f) {
   const code=`import {moveRecords} from ${JSON.stringify(new URL('./local-workflow.mjs',import.meta.url).href)};await moveRecords(JSON.parse(process.argv[1]),JSON.parse(process.argv[2]),{checkStopped:async()=>{},afterRecord:()=>process.exit(99)})`
   const result=spawnSync(process.execPath,['--input-type=module','-e',code,JSON.stringify(f.paths),JSON.stringify(f.plan)],{encoding:'utf8'})
@@ -403,6 +482,25 @@ test('recovery after abrupt exit puts every record back before a retry',async t=
   assert.deepEqual(await Promise.all([10,11,12].map(n=>readFile(path.join(f.src,name(n)),'utf8'))),f.original)
   await moveRecords(f.paths,f.plan,{checkStopped:stopped})
   assert.equal((await collection(f.paths)).current.account,f.to.account)
+})
+
+test('recovery retries a move without changing a destination copy',async t=>{
+  const f=await fixture(t),events=[]
+  const duplicate={...JSON.parse(f.original[1]),isArchived:true}
+  await put(path.join(f.dst,name(11)),duplicate)
+  const plan=()=>planLocal(f.paths,{allAccounts:[f.from,f.to]})
+  await crash({...f,plan:await plan()})
+  const pending=await plan()
+  assert.equal(pending.recovery,true)
+  assert.equal(pending.count,2)
+  assert.deepEqual(pending.alreadyPresent,[name(11)])
+  await runLocal(f.paths,'local-move',pending.token,row=>events.push(row),{io:{
+    plan,quitDesktop:stopped,checkStopped:stopped,openDesktop:stopped
+  }})
+  assert.equal(events.at(-1).moved,2)
+  assert.equal(events.at(-1).alreadyPresent,1)
+  assert.equal(await readFile(path.join(f.src,name(11)),'utf8'),f.original[1])
+  assert.deepEqual(await get(path.join(f.dst,name(11))),duplicate)
 })
 
 test('recovery refuses changed data after an abrupt exit',async t=>{

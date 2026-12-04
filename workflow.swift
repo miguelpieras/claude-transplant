@@ -23,6 +23,7 @@ struct LocalPlan: Decodable {
     let token: String
     let resume: [ResumeItem]
     let limitResumeCount: Int?
+    let alreadyPresent: [String]?
 }
 struct LocalSetup: Decodable {
     let setup: Bool
@@ -34,6 +35,7 @@ struct LocalResult: Decodable {
     let done: Bool?
     let ok: Bool?
     let moved: Int?
+    let alreadyPresent: Int?
     let resume: [ResumeItem]?
     let target: LocalAccount?
     let text: String?
@@ -155,29 +157,35 @@ extension Model {
                 return
             }
             let moved = result.moved ?? 0
+            let alreadyPresent = result.alreadyPresent ?? 0
+            let noun = moved == 1 ? "conversation" : "conversations"
+            var moveSummary = moved > 0 ? "Moved \(moved) \(noun)." : ""
+            if alreadyPresent > 0 {
+                if !moveSummary.isEmpty { moveSummary += " " }
+                moveSummary += "\(alreadyPresent) already on this plan."
+            }
             let items = resume ? result.resume ?? [] : []
             if items.isEmpty {
-                let noun = moved == 1 ? "conversation" : "conversations"
-                note = moved > 0 ? "Moved \(moved) \(noun)." : "Your conversations are on this plan."
+                note = moveSummary.isEmpty ? "Your conversations are on this plan." : moveSummary
                 if limitsOnly { note = "No recent conversations with a usage-limit error need a restart." }
                 else if resume { note += " No recent interrupted conversations need a restart." }
                 flowBusy = false; running = false; refreshWorkflow()
                 return
             }
             note = "Resuming \(items.count) conversations"
-            self.resumeWorkflow(items, target: target, index: 0, moved: moved)
+            self.resumeWorkflow(items, target: target, index: 0, moveSummary: moveSummary)
         }
     }
 
-    private func resumeWorkflow(_ items: [ResumeItem], target: LocalAccount, index: Int, moved: Int, retry: Int = 0) {
-        guard index < items.count else { verifyWorkflow(attempt: 0, moved: moved); return }
+    private func resumeWorkflow(_ items: [ResumeItem], target: LocalAccount, index: Int, moveSummary: String, retry: Int = 0) {
+        guard index < items.count else { verifyWorkflow(attempt: 0, moveSummary: moveSummary); return }
         var identity = ""
         run(["local-identity", "--json"], line: { identity += $0 }) { [weak self] status, error in
             guard let self else { return }
             let current = identity.data(using: .utf8).flatMap { try? JSONDecoder().decode(LocalAccount.self, from: $0) }
             if current == nil && retry < 15 {
                 note = "Waiting for Claude to open"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.resumeWorkflow(items, target: target, index: index, moved: moved, retry: retry + 1) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.resumeWorkflow(items, target: target, index: index, moveSummary: moveSummary, retry: retry + 1) }
                 return
             }
             guard status == 0, let current, current.identity == target.identity else {
@@ -190,13 +198,13 @@ extension Model {
                 DispatchQueue.main.async {
                     if outcome.ok && outcome.message == "already running" { self.flowAlreadyRunning.insert(items[index].recordId) }
                     self.lines.append((outcome.ok ? "resume" : "attention", items[index].title + " | " + outcome.message))
-                    self.resumeWorkflow(items, target: target, index: index + 1, moved: moved)
+                    self.resumeWorkflow(items, target: target, index: index + 1, moveSummary: moveSummary)
                 }
             }
         }
     }
 
-    private func verifyWorkflow(attempt: Int, moved: Int) {
+    private func verifyWorkflow(attempt: Int, moveSummary: String) {
         var text = ""
         run(["local-status", "--json"], line: { text += $0 }) { [weak self] status, error in
             guard let self else { return }
@@ -207,9 +215,10 @@ extension Model {
             let waiting = result.rows.filter { $0.error != nil || !($0.waiting ?? "").isEmpty }.count
             let pending = result.rows.count - active - waiting
             let pendingText = pending == 0 ? "" : attempt < 18 ? " · checking \(pending)" : " · \(pending) unconfirmed"
-            note = "\(moved > 0 ? "Moved \(moved) records. " : "")\(active) resumed\(waiting > 0 ? " · \(waiting) need attention" : "")\(pendingText)"
+            let prefix = moveSummary.isEmpty ? "" : moveSummary + " "
+            note = "\(prefix)\(active) resumed\(waiting > 0 ? " · \(waiting) need attention" : "")\(pendingText)"
             if pending > 0 && attempt < 18 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.verifyWorkflow(attempt: attempt + 1, moved: moved) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.verifyWorkflow(attempt: attempt + 1, moveSummary: moveSummary) }
                 return
             }
             for row in result.rows where row.error != nil || (!row.activity && !flowAlreadyRunning.contains(row.recordId)) || !(row.waiting ?? "").isEmpty {
@@ -317,20 +326,25 @@ struct WorkflowPanel: View {
                 }
                 Text(plan.moving ? "TO" : "CURRENT PLAN").font(.caption).foregroundStyle(.secondary)
                 Text(plan.to.label ?? plan.to.account).font(.callout.weight(.semibold))
-                Text("\(plan.count) conversations").font(.caption).foregroundStyle(.secondary)
+                if !plan.moving || plan.count > 0 {
+                    Text("\(plan.count) conversations").font(.caption).foregroundStyle(.secondary)
+                }
+                if let alreadyPresent = plan.alreadyPresent?.count, alreadyPresent > 0 {
+                    Text("\(alreadyPresent) already on this plan.").font(.caption).foregroundStyle(.secondary)
+                }
                 if model.flowBusy {
                     Text(model.note).font(.caption).foregroundStyle(.secondary)
-                } else if plan.moving {
+                } else if plan.moving && plan.count > 0 {
                     Text("Move these local conversations to this account. Claude will close briefly, then open again.").font(.caption).foregroundStyle(.secondary)
-                } else {
+                } else if !plan.moving {
                     Text("To move these conversations, sign out of Claude and sign into the destination Personal plan. Then click Move.").font(.caption).foregroundStyle(.secondary)
                 }
-                if plan.moving {
+                if plan.moving && plan.count > 0 {
                     Toggle("Resume stopped conversations", isOn: $model.flowResume).font(.caption).disabled(model.flowBusy)
                     if model.flowResume && !plan.resume.isEmpty { Text("Sends a Continue message to unfinished conversations active in the last 24 hours.").font(.caption).foregroundStyle(.secondary) }
                     Button(plan.recovery == true ? "Recover move" : model.flowResume ? "Move and resume" : "Move") { model.startWorkflow(resume: model.flowResume) }
                         .buttonStyle(.borderedProminent).disabled(model.flowBusy || model.flowChecking)
-                } else {
+                } else if !plan.moving {
                     Button("Resume stopped conversations (\(plan.resume.count))") { model.startWorkflow(resume: true) }
                         .buttonStyle(.borderedProminent).disabled(model.flowBusy || model.flowChecking || plan.resume.isEmpty)
                 }
